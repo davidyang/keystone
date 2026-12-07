@@ -665,6 +665,10 @@ class Config:
         if not 0 <= reentry <= 60:
             raise ValueError("aiport.reentry_seconds must be between 0 and 60")
         self.aiport.reentry_seconds = reentry
+        if isinstance(self.aiport.substream_discovery, str):
+            self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
+        if not isinstance(self.aiport.substream_discovery, bool):
+            raise ValueError("aiport.substream_discovery must be a boolean")
         self.validate_aiport_audio()
         self.validate_aiport_animals()
         self.validate_aiport_package()
