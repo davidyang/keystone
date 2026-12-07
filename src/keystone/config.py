@@ -402,8 +402,10 @@ class AiPortConfig:
     audio_alarms_cooldown_ms: int = 5000
     audio_alarms_max_event_seconds: float = 90.0
     audio_alarms_min_dbfs: float = DEFAULT_AUDIO_ALARMS_MIN_DBFS
-    # Initial FLV audio header wait before falling back to video-only (retried on later reconnects).
+    # Initial FLV audio header wait before falling back to video-only (retried on reconnect).
     flv_audio_header_timeout: float = 15.0
+    # Query ONVIF Media GetProfiles/GetStreamUri so Protect video2/video3 use a native H.264 substream.
+    substream_discovery: bool = True
     # Optional CLIP check before a YOLOX animal candidate reaches the smart-event tracker.
     animal_clip_verify: bool = False
     animal_clip_min_margin: float = -0.02
@@ -1105,6 +1107,7 @@ def load_config(
         ),
         ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
+        ("AIPORT_SUBSTREAM_DISCOVERY", cfg.aiport, "substream_discovery", _as_bool),
         ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
         ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),
         ("AIPORT_ANIMAL_CLIP_TIMEOUT_SECONDS", cfg.aiport, "animal_clip_timeout_seconds", float),

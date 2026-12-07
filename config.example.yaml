@@ -76,6 +76,7 @@ aiport:
   audio_alarms_max_event_seconds: 90
   audio_alarms_min_dbfs: -42.0      # Noise-floor gate (dBFS; -90 disables) skipping silent YAMNet windows
   flv_audio_header_timeout: 15      # Initial FLV audio header wait (s) before video-only fallback (retried on reconnect)
+  substream_discovery: true         # Query ONVIF GetProfiles so Protect video2/video3 use the camera's H.264 substream
   # Optional second look at YOLOX animal candidates using the existing search CLIP encoder.
   animal_clip_verify: false
   animal_clip_min_margin: -0.02     # Required best animal minus best look-alike cosine score
