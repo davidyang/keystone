@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import json
 from collections.abc import AsyncIterator
 from io import BytesIO
 from pathlib import Path
@@ -17,6 +18,13 @@ from PIL import Image
 
 from keystone.app import KeystoneRuntime
 from keystone.config import Config, VisionConfig, load_config
+from keystone.ram_tags import RamTagVocabulary
+from keystone.taxonomy import (
+    AMBIGUOUS_VEHICLE_MAKES,
+    PROTECT_VEHICLE_MAKES,
+    VEHICLE_MAKE_ALIASES,
+    VEHICLE_MAKES,
+)
 from keystone.vlm import (
     _JSON_SCHEMA,
     _SUMMARY_JSON_SCHEMA,
@@ -238,6 +246,9 @@ def test_compact_prompt_rules_and_schema_compatibility():
         "vehicle_type": "pickup truck",
     }
 
+    # Car makes appear in the prompt only as a rule, never as examples a small model can copy.
+    assert not any(make in DEFAULT_SYSTEM_PROMPT for make in ("Tesla", "Toyota", "Ford"))
+
     no_attrs = parse_vision_output('{"description":"Brown dog running.","tags":["dog"]}')
     assert no_attrs.attributes == {}
 
@@ -271,6 +282,108 @@ def test_compact_prompt_rules_and_schema_compatibility():
         '{"description":"Deer on driveway.","tags":["deer"],"subjects":["deer"]}'
     )
     assert invalid_subjects.subjects is None
+
+
+@pytest.mark.parametrize(
+    ("description", "tags", "make", "kept_tags", "kept_make"),
+    [
+        # Issue #143: no make in the sentence, so the make tags and attribute are dropped.
+        ("A blue car drives past parked cars.", ["blue", "car", "ford", "blue ford"], "Toyota", ["blue", "car"], None),
+        # Named makes, including possessives and multi-word values, survive.
+        ("A red Tesla's door opens.", ["red", "tesla", "car"], "Tesla", ["red", "tesla", "car"], "Tesla"),
+        ("Silver Ford pickup pulls out.", ["ford", "pickup"], "Ford F-150", ["ford", "pickup"], "Ford F-150"),
+        # A short name in the sentence grounds the full name, and the reverse.
+        ("A Chevy truck drives past.", ["chevy", "chevrolet"], "Chevrolet", ["chevy", "chevrolet"], "Chevrolet"),
+        ("A white Volkswagen van parks.", ["vw", "volkswagen"], "VW", ["vw", "volkswagen"], "VW"),
+        # Only makes need support: other tags and unlisted words are left alone.
+        ("A van parks.", ["white", "delivery", "ups"], None, ["white", "delivery", "ups"], None),
+        # Every make Protect can tag is checked, with or without a vehicle_make.
+        ("A black sedan waits.", ["sedan", "cadillac"], "Cadillac", ["sedan"], None),
+        ("A blue car passes.", ["car", "cadillac"], None, ["car"], None),
+        # Protect writes two-word makes as one word.
+        ("A green Land Rover parks.", ["landrover"], "Land Rover", ["landrover"], "Land Rover"),
+        ("A green SUV parks.", ["suv", "landrover"], "Land Rover", ["suv"], None),
+        # A make that is also a word must be written as a name; the word alone is no make.
+        ("A jaguar walks beside a blue car.", ["jaguar", "car"], "Jaguar", ["jaguar", "car"], None),
+        ("A mini van and a smart car park.", ["van"], "Smart", ["van"], None),
+        ("A green Jaguar sedan parks.", ["jaguar", "sedan"], "Jaguar", ["jaguar", "sedan"], "Jaguar"),
+        ("A white RAM 1500 pickup idles.", ["ram", "pickup"], "Ram", ["ram", "pickup"], "Ram"),
+        # An unrecognised make must be named in full, not share a word or two.
+        ("A brick wall runs beside a blue car.", ["car", "great wall"], "Great Wall", ["car"], None),
+        ("A blue car passes.", ["car"], "not a blue car", ["car"], None),
+        ("A Great Wall pickup parks.", ["great wall"], "Great Wall", ["great wall"], "Great Wall"),
+        # Accents fold, so "Škoda" names "Skoda" and the reverse.
+        ("A white Škoda parks.", ["skoda"], "Skoda", ["skoda"], "Skoda"),
+        ("A Citroen van parks.", ["citroën"], "Citroën", ["citroën"], "Citroën"),
+        # A body type shared with the sentence doesn't support the make in front of it.
+        ("A silver SUV passes.", ["suv"], "Ford SUV", ["suv"], None),
+        ("A silver SUV passes.", ["suv"], "Polestar SUV", ["suv"], None),
+    ],
+)
+def test_parse_drops_vehicle_makes_the_description_does_not_name(description, tags, make, kept_tags, kept_make):
+    attributes = {"vehicle_color": "blue"} | ({"vehicle_make": make} if make else {})
+    result = parse_vision_output(json.dumps({"description": description, "tags": tags, "attributes": attributes}))
+
+    assert result.tags == kept_tags
+    assert result.attributes.get("vehicle_make") == kept_make
+    assert result.attributes["vehicle_color"] == "blue"
+
+
+@pytest.mark.parametrize(
+    ("description", "english", "kept_tags", "kept_make"),
+    [
+        # A localized description has no English words to check makes against; neither has an empty one.
+        ("青い車が通り過ぎる。", False, ["ford", "car"], "Ford"),
+        ("", True, ["ford", "car"], "Ford"),
+        # Checked as English, it names no make.
+        ("青い車が通り過ぎる。", True, ["car"], None),
+    ],
+)
+def test_parse_keeps_makes_it_cannot_check(description, english, kept_tags, kept_make):
+    answer = {"description": description, "tags": ["ford", "car"], "attributes": {"vehicle_make": "Ford"}}
+    result = parse_vision_output(json.dumps(answer), description_is_english=english)
+
+    assert result.tags == kept_tags
+    assert result.attributes.get("vehicle_make") == kept_make
+
+
+def test_parse_keeps_make_words_but_not_vehicle_make_without_a_vehicle():
+    answer = {"description": "A ram grazes.", "tags": ["ram", "sheep"], "subjects": ["animal"]}
+    result = parse_vision_output(json.dumps(answer | {"attributes": {"vehicle_make": "Ram"}}))
+
+    # "ram" is a sheep here, and a vehicle_make on its own is no evidence of a vehicle.
+    assert result.tags == ["ram", "sheep"]
+    assert "vehicle_make" not in result.attributes
+
+    # Unambiguous make tags are still dropped on non-vehicle scenes when unnamed in the caption,
+    # while ambiguous words like "ram" on a sheep caption remain untouched.
+    dog_answer = {
+        "description": "A dog plays in the yard.",
+        "tags": ["dog", "ford", "blue ford", "cadillac"],
+        "subjects": ["animal"],
+    }
+    assert parse_vision_output(json.dumps(dog_answer)).tags == ["dog"]
+    sheep_answer = {"description": "A sheep grazes.", "tags": ["ram", "sheep"], "subjects": ["animal"]}
+    assert parse_vision_output(json.dumps(sheep_answer)).tags == ["ram", "sheep"]
+
+
+def test_protect_vehicle_makes_are_protect_tags():
+    vocab = RamTagVocabulary().tags
+    assert not PROTECT_VEHICLE_MAKES - (VEHICLE_MAKES | VEHICLE_MAKE_ALIASES) - vocab
+    assert AMBIGUOUS_VEHICLE_MAKES <= PROTECT_VEHICLE_MAKES
+
+
+async def test_describe_keeps_makes_beside_a_localized_description(monkeypatch: pytest.MonkeyPatch):
+    async def fake_ollama(self: VisionClient, *_args: Any, **_kwargs: Any) -> str:
+        return json.dumps(
+            {"description": "白いトヨタが駐車する。", "tags": ["toyota"], "attributes": {"vehicle_make": "Toyota"}}
+        )
+
+    monkeypatch.setattr(VisionClient, "_call_ollama", fake_ollama)
+    result = await VisionClient(VisionConfig(language="Japanese")).describe([_jpeg((32, 32), (0, 0, 0))])
+
+    assert result.tags == ["toyota"]
+    assert result.attributes["vehicle_make"] == "Toyota"
 
 
 @pytest.mark.parametrize(

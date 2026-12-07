@@ -267,6 +267,35 @@ VEHICLE_TYPE_WORDS: frozenset[str] = frozenset(
     }
 )
 
+VEHICLE_MAKES = frozenset(
+    {
+        "tesla",
+        "toyota",
+        "honda",
+        "ford",
+        "bmw",
+        "mercedes",
+        "audi",
+        "rivian",
+        "subaru",
+        "chevrolet",
+        "jeep",
+        "porsche",
+        "nissan",
+        "hyundai",
+        "kia",
+        "volkswagen",
+        "lexus",
+        "mazda",
+    }
+)
+
+# Short names a caption may use for a make, mapped to the full name in VEHICLE_MAKES.
+VEHICLE_MAKE_SHORT_NAMES: dict[str, str] = {"chevy": "chevrolet", "vw": "volkswagen", "benz": "mercedes"}
+
+# Also recognized as make hints, even when not used as object-filter keywords.
+VEHICLE_MAKE_ALIASES: frozenset[str] = frozenset({"volvo", "gmc", "ram", "dodge", *VEHICLE_MAKE_SHORT_NAMES})
+
 OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
     "person": frozenset(
         {
@@ -299,28 +328,7 @@ OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
             "contractor",
         }
     ),
-    "vehicle": VEHICLE_TYPE_WORDS | frozenset(
-        {
-            "tesla",
-            "toyota",
-            "honda",
-            "ford",
-            "bmw",
-            "mercedes",
-            "audi",
-            "rivian",
-            "subaru",
-            "chevrolet",
-            "jeep",
-            "porsche",
-            "nissan",
-            "hyundai",
-            "kia",
-            "volkswagen",
-            "lexus",
-            "mazda",
-        }
-    ),
+    "vehicle": VEHICLE_TYPE_WORDS | VEHICLE_MAKES,
     "animal": frozenset(
         {
             *WILDLIFE_SPECIES,
@@ -353,3 +361,24 @@ OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
         }
     ),
 }
+
+# The makes Protect can tag (ram_tags.txt), for checking makes against the caption. The extra
+# ones stay out of VEHICLE_MAKES / VEHICLE_MAKE_ALIASES, which also mark an object as a vehicle,
+# because several are everyday words (AMBIGUOUS_VEHICLE_MAKES); "seat" is left out because it is
+# also part of a car.
+PROTECT_VEHICLE_MAKES: frozenset[str] = VEHICLE_MAKES | VEHICLE_MAKE_ALIASES | frozenset(
+    {
+        "abarth", "acura", "alfaromeo", "astonmartin", "bentley", "borgward", "bugatti", "buick",
+        "byd", "cadillac", "chrysler", "citroen", "cupra", "dacia", "ds", "ferrari", "fiat",
+        "fisker", "genesis", "hummer", "infiniti", "jaguar", "karma", "lamborghini", "lancia",
+        "landrover", "lincoln", "lotus", "lucid", "luxgen", "maserati", "mclaren", "mg", "mini",
+        "mitsubishi", "morgan", "nio", "opel", "pagani", "peugeot", "polestar", "renault",
+        "rollsroyce", "saab", "skoda", "smart", "suzuki",
+    }
+)
+
+# Makes that are also everyday words or names ("a jaguar walks", "a smart car", "Mr Lincoln"):
+# a caption names one of these only when it writes it as a name mid-sentence ("a Jaguar sedan").
+AMBIGUOUS_VEHICLE_MAKES: frozenset[str] = frozenset(
+    {"dodge", "genesis", "jaguar", "karma", "lincoln", "lotus", "lucid", "mini", "morgan", "ram", "smart"}
+)

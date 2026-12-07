@@ -1876,3 +1876,42 @@ async def test_sync_postgres_password_raises_and_redacts_when_both_paths_fail(
     assert secret not in caplog.text
     assert "s''ecret-999" not in caplog.text
     assert "<redacted>" in caplog.text
+
+
+async def test_review_runtime_stop_retries_search_after_cancelled_management_cleanup():
+    search = SimpleNamespace(stop=AsyncMock())
+    cleanup_entered = asyncio.Event()
+
+    async def hold_cleanup():
+        cleanup_entered.set()
+        await asyncio.Future()
+
+    runtime = SimpleNamespace(
+        discovery=None,
+        aiport=None,
+        control=None,
+        search=search,
+        worker=None,
+        _mgmt_runner=SimpleNamespace(cleanup=hold_cleanup),
+        _web_runner=None,
+        enhancer=None,
+        vision=None,
+        embedder=SimpleNamespace(close=AsyncMock()),
+        stt=None,
+        notifier=SimpleNamespace(close=AsyncMock()),
+        history=SimpleNamespace(close=lambda: None),
+    )
+    stopped = asyncio.create_task(KeystoneRuntime.stop(runtime))  # type: ignore[arg-type]
+    await asyncio.wait_for(cleanup_entered.wait(), 1)
+    stopped.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopped
+
+    # Retry even if cleanup failed, then ensure repeated stops cannot lose or stop search twice.
+    runtime._mgmt_runner.cleanup = AsyncMock()
+    retained = runtime.search is search
+    await KeystoneRuntime.stop(runtime)  # type: ignore[arg-type]
+    await KeystoneRuntime.stop(runtime)  # type: ignore[arg-type]
+    assert retained
+    search.stop.assert_awaited_once()
+    assert runtime.search is None

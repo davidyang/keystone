@@ -65,6 +65,7 @@ from .aiport_detector import (
 )
 from .aiport_flv import (
     FlvStreamRelay,
+    VaapiTranscode,
     redact_credentials,
     redact_stream_urls,
     terminate_process,
@@ -1987,7 +1988,7 @@ class AiPortService:
             clock_offset_ms=lambda: self._clock_offset_ms,
             camera_clock=self._uses_camera_clock(cam),
             local_consumers_wanted=local_consumers_wanted,
-            transcode_vaapi_device=self._relay_transcode_device(),
+            vaapi_transcode=self._relay_vaapi_transcode(),
         )
         for channel, (destination, stream_name) in cam.channels.items():
             if channel not in _SUBSTREAM_CHANNELS or not (cam.substream_ready and cam.substream_url):
@@ -2166,11 +2167,20 @@ class AiPortService:
             else:
                 await self._stop_substream_relay(cam)
 
-    def _relay_transcode_device(self) -> str:
+    def _relay_vaapi_transcode(self) -> VaapiTranscode | None:
         accel = self.config.acceleration
-        if accel.enabled and accel.ffmpeg_hwaccel in {"auto", "vaapi"} and probe_vaapi_device(accel.ffmpeg_device):
-            return accel.ffmpeg_device
-        return ""
+        hardware_decode = accel.ffmpeg_hwaccel in {"auto", "vaapi"}
+        if not accel.enabled or accel.ffmpeg_transcode == "none":
+            return None
+        if accel.ffmpeg_transcode == "auto" and not hardware_decode:
+            return None
+        if not probe_vaapi_device(accel.ffmpeg_device):
+            return None
+        return VaapiTranscode(
+            device=accel.ffmpeg_device,
+            hardware_decode=hardware_decode,
+            cqp=accel.ffmpeg_transcode_qp if accel.ffmpeg_transcode_rc_mode == "cqp" else None,
+        )
 
     @staticmethod
     def _local_flv_relay(cam: PairedCameraState) -> FlvStreamRelay | None:

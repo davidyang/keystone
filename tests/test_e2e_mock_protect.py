@@ -399,3 +399,91 @@ async def test_full_protect_lifecycle_adopt_caption_search_webhook(tmp_path: Pat
         await runtime.stop()
         for runner in runners:
             await runner.cleanup()
+
+
+async def test_runtime_drains_search_when_adoption_finishes_during_shutdown(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.device.bind_host = "127.0.0.1"
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.device.mgmt_port = 0
+    cfg.device.discovery_enabled = False
+    cfg.device.mgmt_use_tls = False
+    cfg.web.enabled = False
+    cfg.aiport.enabled = False
+    opened = asyncio.Event()
+    active_searches = 0
+
+    async def hold_control(service):
+        await asyncio.Future()
+
+    async def hold_search(service):
+        nonlocal active_searches
+        active_searches += 1
+        opened.set()
+        try:
+            await asyncio.Future()
+        finally:
+            active_searches -= 1
+
+    monkeypatch.setattr("keystone.app.load_or_pin_fingerprint", lambda *args, **kwargs: ("ab" * 32, True))
+    monkeypatch.setattr("keystone.app.ControlService._run_loop", hold_control)
+    monkeypatch.setattr("keystone.app.SearchService._connect_once", hold_search)
+    embedder = _FakeEmbedder()
+    runtime = KeystoneRuntime(cfg, embedder=embedder, vision=_FakeVision())
+    await runtime.start()
+    control, search = runtime.control, runtime.search
+    assert control is not None and search is not None
+    original_stop = control.stop
+    queued_callback = control.on_adopted
+    real_search_start = search.start
+    real_search_stop = search.stop
+    shutdown_starts = []
+    control_drained_before_search = []
+    embedder_closed_with_search = []
+    runtime.store.state["management"] = {"token": "test-adopt-token"}
+    control._pending_token = "test-adopt-token"
+    control._time_sync_id = "test-adopt-time-sync"
+
+    async def adopt_while_stopping():
+        await control._handle_response({"id": "test-adopt-time-sync", "errorCode": 0}, {})
+        if queued_callback is not None:
+            await queued_callback()
+        await original_stop()
+
+    async def track_search_start():
+        shutdown_starts.append(True)
+        await real_search_start()
+
+    async def track_search_stop():
+        control_drained_before_search.append(control._task is None)
+        await real_search_stop()
+
+    async def close_embedder():
+        embedder_closed_with_search.append(
+            active_searches > 0 or search._task is not None or control._task is not None
+        )
+
+    monkeypatch.setattr(search, "start", track_search_start)
+    monkeypatch.setattr(search, "stop", track_search_stop)
+    monkeypatch.setattr(control, "stop", adopt_while_stopping)
+    monkeypatch.setattr(embedder, "close", close_embedder)
+    try:
+        await asyncio.wait_for(runtime.stop(), 3)
+        assert embedder_closed_with_search == [False]
+        assert shutdown_starts == []
+        assert control_drained_before_search == [True]
+        assert runtime.store.adopted
+        assert active_searches == 0
+    finally:
+        await search.stop()
+
+    # A new runtime should still connect using the adoption persisted during shutdown.
+    opened.clear()
+    restarted = KeystoneRuntime(cfg, embedder=_FakeEmbedder(), vision=_FakeVision())
+    await restarted.start()
+    try:
+        await asyncio.wait_for(opened.wait(), 2)
+        assert active_searches == 1
+    finally:
+        await restarted.stop()
+    assert active_searches == 0

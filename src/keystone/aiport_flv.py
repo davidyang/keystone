@@ -420,8 +420,15 @@ class LocalFlvSubscription:
                 transport.abort()
 
 
+@dataclass(frozen=True)
+class VaapiTranscode:
+    device: str
+    hardware_decode: bool
+    cqp: int | None
+
+
 class FlvStreamRelay:
-    """Zero-video-transcode RTSP -> multi-channel extendedFlv TCP fan-out with onClockSync.
+    """RTSP -> multi-channel extendedFlv TCP fan-out with onClockSync.
 
     A single ``ffmpeg`` process reads the camera's RTSP stream once and fans out the FLV byte
     stream to every active Protect ingest channel (``video1`` High/recording, ``video2``
@@ -450,13 +457,12 @@ class FlvStreamRelay:
         clock_offset_ms: Callable[[], int] | None = None,
         camera_clock: bool = False,
         local_consumers_wanted: Callable[[], bool] | None = None,
-        transcode_vaapi_device: str = "",
+        vaapi_transcode: VaapiTranscode | None = None,
         max_consecutive_failures: int = 0,
         on_unavailable: Callable[[], None] | None = None,
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
-        # VA-API render node used to re-encode a non-H.264 (e.g. H.265) source as H.264.
-        self.transcode_vaapi_device = transcode_vaapi_device
+        self._vaapi_transcode = vaapi_transcode
         self.transcoding = False
         self._transcode_verified = False  # True once a re-encoded stream has reached Protect
         self.device_id = device_id
@@ -1098,18 +1104,28 @@ class FlvStreamRelay:
             "-analyzeduration",
             "2000000",
         ]
-        if self.transcoding:
-            args.extend([
-                "-hwaccel", "vaapi", "-hwaccel_device", self.transcode_vaapi_device,
-                "-hwaccel_output_format", "vaapi",
-            ])
+        transcode = self._vaapi_transcode if self.transcoding else None
+        if transcode is not None:
+            if transcode.hardware_decode:
+                args.extend([
+                    "-hwaccel", "vaapi", "-hwaccel_device", transcode.device,
+                    "-hwaccel_output_format", "vaapi",
+                ])
+            else:
+                args.extend(["-vaapi_device", transcode.device])
         args.extend(["-i", self.rtsp_url, "-map", "0:v:0"])
-        if self.transcoding:
+        if transcode is not None:
+            if not transcode.hardware_decode:
+                args.extend(["-vf", "format=nv12,hwupload"])
             # Keep the camera's keyframes so GOPs line up; no B-frames for Protect's FLV ingest.
             args.extend([
                 "-c:v", "h264_vaapi", "-profile:v", "high", "-bf", "0",
-                "-b:v", "8M", "-maxrate", "12M", "-force_key_frames", "source",
             ])
+            if transcode.cqp is None:
+                args.extend(["-b:v", "8M", "-maxrate", "12M"])
+            else:
+                args.extend(["-rc_mode", "CQP", "-qp", str(transcode.cqp)])
+            args.extend(["-force_key_frames", "source"])
         else:
             args.extend(["-c:v", "copy"])
         args.extend([
@@ -1212,11 +1228,11 @@ class FlvStreamRelay:
                 # FFmpeg can close stdout before its startup error arrives on stderr.
                 await asyncio.wait({stderr_task}, timeout=_STDERR_DRAIN_TIMEOUT)
                 if _FLV_AVC_TAG_REJECTION in self._last_stderr:
-                    if self.transcode_vaapi_device and not self.transcoding:
+                    if self._vaapi_transcode is not None and not self.transcoding:
                         self.transcoding = True
                         LOG.info(
                             "FLV relay for %s: source is not H.264, re-encoding with VA-API (%s)",
-                            self.device_id, self.transcode_vaapi_device,
+                            self.device_id, self._vaapi_transcode.device,
                         )
                         raise _TranscodeSwitch from exc
                     self.avc_incompatible = True

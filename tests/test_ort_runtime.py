@@ -184,6 +184,9 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
     assert cfg.acceleration.ffmpeg_hwaccel == "auto"
     assert ort_runtime.normalize_ffmpeg_hwaccel("") == "auto"
     assert cfg.acceleration.ffmpeg_device == "/dev/dri/renderD128"
+    assert cfg.acceleration.ffmpeg_transcode == "auto"
+    assert cfg.acceleration.ffmpeg_transcode_rc_mode == "bitrate"
+    assert cfg.acceleration.ffmpeg_transcode_qp == 26
 
     yml = tmp_path / "cfg.yaml"
     yml.write_text(
@@ -196,6 +199,9 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
         "  openvino_precision: FP32\n"
         "  openvino_gpu_large_allocations: false\n"
         "  ffmpeg_hwaccel: auto\n"
+        "  ffmpeg_transcode: VAAPI\n"
+        "  ffmpeg_transcode_rc_mode: CQP\n"
+        "  ffmpeg_transcode_qp: 51\n"
         "  ffmpeg_device: /dev/dri/renderD129\n",
         encoding="utf-8",
     )
@@ -207,6 +213,9 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
     assert loaded.acceleration.openvino_gpu_large_allocations is False
     assert loaded.acceleration.ffmpeg_hwaccel == "auto"
     assert loaded.acceleration.ffmpeg_device == "/dev/dri/renderD129"
+    assert loaded.acceleration.ffmpeg_transcode == "vaapi"
+    assert loaded.acceleration.ffmpeg_transcode_rc_mode == "cqp"
+    assert loaded.acceleration.ffmpeg_transcode_qp == 51
 
     monkeypatch.setenv("KEYSTONE_ACCEL_ENABLED", "true")
     monkeypatch.setenv("KEYSTONE_ACCEL_PROVIDER", "cpu")
@@ -216,6 +225,9 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setenv("KEYSTONE_ACCEL_OPENVINO_GPU_LARGE_ALLOCATIONS", "true")
     monkeypatch.setenv("KEYSTONE_ACCEL_FFMPEG_HWACCEL", "vaapi")
     monkeypatch.setenv("KEYSTONE_ACCEL_FFMPEG_DEVICE", "/dev/dri/renderD130")
+    monkeypatch.setenv("KEYSTONE_ACCEL_FFMPEG_TRANSCODE", "none")
+    monkeypatch.setenv("KEYSTONE_ACCEL_FFMPEG_TRANSCODE_RC_MODE", "bitrate")
+    monkeypatch.setenv("KEYSTONE_ACCEL_FFMPEG_TRANSCODE_QP", "1")
     overridden = load_config(yml)
     assert overridden.acceleration.enabled is True
     assert overridden.acceleration.provider == "cpu"
@@ -225,6 +237,9 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
     assert overridden.acceleration.openvino_gpu_large_allocations is True
     assert overridden.acceleration.ffmpeg_hwaccel == "vaapi"
     assert overridden.acceleration.ffmpeg_device == "/dev/dri/renderD130"
+    assert overridden.acceleration.ffmpeg_transcode == "none"
+    assert overridden.acceleration.ffmpeg_transcode_rc_mode == "bitrate"
+    assert overridden.acceleration.ffmpeg_transcode_qp == 1
 
     monkeypatch.setenv("KEYSTONE_ACCEL_ENABLED", "false")
     assert load_config(yml).acceleration.enabled is False
@@ -236,6 +251,8 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
         ("provider", "tensorrt"),
         ("openvino_precision", "BF16"),
         ("ffmpeg_hwaccel", "nvdec"),
+        ("ffmpeg_transcode", "qsv"),
+        ("ffmpeg_transcode_rc_mode", "cbr"),
     ],
 )
 def test_acceleration_config_rejects_invalid_values(tmp_path: Path, field: str, bad_value: str):
@@ -243,6 +260,17 @@ def test_acceleration_config_rejects_invalid_values(tmp_path: Path, field: str, 
     setattr(cfg.acceleration, field, bad_value)
     with pytest.raises(ValueError):
         cfg.resolve_defaults()
+
+
+@pytest.mark.parametrize("qp", ["0", "52", "26.5", "true", "invalid"])
+def test_acceleration_config_rejects_invalid_transcode_qp(tmp_path: Path, qp: str):
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text(
+        f"device:\n  advertise_ip: 127.0.0.1\nacceleration:\n  ffmpeg_transcode_qp: {qp}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="acceleration.ffmpeg_transcode_qp"):
+        load_config(yml, use_env=False)
 
 
 # ---------------------------------------------------------------------------

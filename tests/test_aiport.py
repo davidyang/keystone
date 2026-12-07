@@ -1499,6 +1499,8 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
             [
                 f"#!{sys.executable}",
                 "import sys, time",
+                "assert sys.argv[sys.argv.index('-c:v') + 1] == 'copy'",
+                "assert '-hwaccel' not in sys.argv and '-vaapi_device' not in sys.argv",
                 f"meta = {build_flv_tag(0x12, meta_body, 0, extended=False)!r}",
                 f"avc = {build_flv_tag(0x09, avc_seq, 0, extended=False)!r}",
                 f"aac = {build_flv_tag(0x08, aac_seq, 0, extended=False)!r}",
@@ -1558,6 +1560,7 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
         stream_name="HIGH_REC_001",
         channel="video1",
         include_audio=True,
+        vaapi_transcode=aiport_flv.VaapiTranscode("/dev/dri/renderD128", False, 26),
     )
     try:
         relay.start()
@@ -2890,42 +2893,108 @@ async def test_flv_relay_reports_h264_requirement(tmp_path: Path, include_audio:
         await server.wait_closed()
 
 
-async def test_flv_relay_reencodes_h265_with_vaapi(tmp_path: Path):
-    from keystone.aiport_flv import FlvStreamRelay
-
+@pytest.mark.parametrize(
+    ("acceleration", "device_available", "expected_decode"),
+    [
+        pytest.param({}, True, "vaapi", id="default-zero-copy-bitrate"),
+        pytest.param(
+            {
+                "ffmpeg_hwaccel": "none",
+                "ffmpeg_transcode": "vaapi",
+                "ffmpeg_transcode_rc_mode": "cqp",
+                "ffmpeg_transcode_qp": 29,
+            },
+            True, "software", id="software-decode-cqp",
+        ),
+        pytest.param(
+            {"ffmpeg_hwaccel": "vaapi", "ffmpeg_transcode": "vaapi", "ffmpeg_transcode_rc_mode": "cqp"},
+            True, "vaapi", id="zero-copy-cqp",
+        ),
+        pytest.param(
+            {"ffmpeg_hwaccel": "videotoolbox", "ffmpeg_transcode": "vaapi"},
+            True, "software", id="other-decode-backend",
+        ),
+        pytest.param({"ffmpeg_hwaccel": "none"}, True, None, id="default-software-decode"),
+        pytest.param({"ffmpeg_transcode": "none"}, True, None, id="transcode-disabled"),
+        pytest.param(
+            {"ffmpeg_transcode": "vaapi", "enabled": False}, True, None, id="acceleration-disabled",
+        ),
+        pytest.param({"ffmpeg_transcode": "vaapi"}, False, None, id="vaapi-device-unavailable"),
+    ],
+)
+async def test_flv_relay_reencodes_h265_with_vaapi(
+    tmp_path: Path, monkeypatch, acceleration, device_available, expected_decode,
+):
     seen = tmp_path / "transcode_args.txt"
     fake_ffmpeg = tmp_path / "fake_h265_ffmpeg.py"
     fake_ffmpeg.write_text(
         f"#!{sys.executable}\n"
-        "import sys\n"
-        "if 'h264_vaapi' in sys.argv:\n"
-        f"    open({str(seen)!r}, 'w').write(' '.join(sys.argv[1:]))\n"
-        "    sys.exit(1)\n"
-        "print(\"[flv @ 0x123] Tag [7][0][0][0] incompatible with output codec id '173'\","
+        "import json, sys\n"
+        f"with open({str(seen)!r}, 'a') as log:\n"
+        "    print(json.dumps(sys.argv[1:]), file=log)\n"
+        "if 'h264_vaapi' not in sys.argv:\n"
+        "    print(\"[flv @ 0x123] Tag [7][0][0][0] incompatible with output codec id '173'\","
         " file=sys.stderr)\n"
         "sys.exit(1)\n",
         encoding="utf-8",
     )
     fake_ffmpeg.chmod(0o755)
 
+    cfg = Config(state_dir=tmp_path / "state", ffmpeg_path=str(fake_ffmpeg))
+    for field, value in acceleration.items():
+        setattr(cfg.acceleration, field, value)
+    cfg.resolve_defaults()
+    device = cfg.acceleration.ffmpeg_device
+    monkeypatch.setattr(aiport, "probe_vaapi_device", lambda path: path == device and device_available)
+    service = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
     server, port = await _start_discard_ingest_server()
-    relay = FlvStreamRelay(
-        ffmpeg_path=str(fake_ffmpeg),
+    cam = PairedCameraState(
         device_id="CAM_HEVC",
-        rtsp_url="rtsp://192.0.2.10/stream",
-        destination=f"tcp://127.0.0.1:{port}",
-        include_audio=False,
-        transcode_vaapi_device="/dev/dri/renderD128",
+        stream_url="rtsp://192.0.2.10/stream",
+        channels={"video1": (f"tcp://127.0.0.1:{port}", "CAM_HEVC_0")},
     )
+    relay = service._create_camera_relay(cam)
+    cam.relay = relay
     try:
         relay.start()
         async with asyncio.timeout(3):
             while not relay.avc_incompatible:
                 await asyncio.sleep(0.05)
-        args = seen.read_text()
-        assert "-hwaccel_device /dev/dri/renderD128" in args and "-tag:v 7" in args
-        assert args.index("-hwaccel") < args.index("-i ")
-        # The fake encode fails, so the relay gives up and analysis can use direct RTSP.
+        passthrough, *retries = map(json.loads, seen.read_text().splitlines())
+        assert passthrough[passthrough.index("-c:v") + 1] == "copy"
+        assert AiPortService._local_flv_relay(cam) is None
+        if expected_decode is None:
+            assert retries == []
+            assert "require H.264 (AVC)" in (relay.last_error or "")
+            return
+
+        args, = retries
+        input_index = args.index("-i")
+        assert args.count("-i") == 1
+        assert args[args.index("-c:v") + 1] == "h264_vaapi"
+        assert args[args.index("-tag:v") + 1] == "7"
+        assert args[args.index("-force_key_frames") + 1] == "source"
+        assert args[args.index("-c:a") + 1] == "aac"
+        assert "0:a:0?" in args
+        if expected_decode == "vaapi":
+            assert args[args.index("-hwaccel") + 1] == "vaapi"
+            assert args[args.index("-hwaccel_output_format") + 1] == "vaapi"
+            assert args.index("-hwaccel_device") < input_index
+            assert args[args.index("-hwaccel_device") + 1] == device
+            assert "-vf" not in args
+        else:
+            assert not {"-hwaccel", "-hwaccel_device", "-hwaccel_output_format"}.intersection(args)
+            assert args.index("-vaapi_device") < input_index < args.index("-vf")
+            assert args[args.index("-vaapi_device") + 1] == device
+            assert args[args.index("-vf") + 1] == "format=nv12,hwupload"
+        if acceleration.get("ffmpeg_transcode_rc_mode") == "cqp":
+            assert args[args.index("-rc_mode") + 1] == "CQP"
+            assert args[args.index("-qp") + 1] == str(acceleration.get("ffmpeg_transcode_qp", 26))
+            assert not {"-b:v", "-maxrate", "-bufsize"}.intersection(args)
+        else:
+            assert args[args.index("-b:v") + 1] == "8M"
+            assert args[args.index("-maxrate") + 1] == "12M"
+            assert "-rc_mode" not in args and "-qp" not in args
         assert relay.transcoding and "VA-API failed" in (relay.last_error or "")
     finally:
         await relay.stop()

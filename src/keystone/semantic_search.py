@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,8 @@ from .text_utils import tokenize_words
 LOG = logging.getLogger(__name__)
 
 _CACHE_VERSION = "v1"
+
+type _IndexBatchEncoder = Callable[[list[str], int], Awaitable[list[list[float]]]]
 
 # Split multi-concept queries on conjunctions, spatial prepositions, and action verbs
 # while keeping phrases like "bird of prey" and "black leather jacket" intact.
@@ -350,9 +353,20 @@ class SemanticTagIndex:
         self._cen_mat = cen_mat
         self._physical_mask = np.asarray([_is_physical_tag(t) for t in sorted_tags], dtype=bool)
 
-    async def _build_prototypes(self) -> None:
+    async def _embed_index_texts(
+        self, texts: list[str], batch_size: int, embed_batch: _IndexBatchEncoder | None
+    ) -> list[list[float]]:
+        if embed_batch is None:
+            return await self.embedder.embed_texts_batch(texts, batch_size=batch_size)  # type: ignore[attr-defined]
+        # Yield the search inference slot between batches so waiting requests can use it.
+        vectors = []
+        for offset in range(0, len(texts), batch_size):
+            vectors.extend(await embed_batch(texts[offset : offset + batch_size], batch_size))
+        return vectors
+
+    async def _build_prototypes(self, embed_batch: _IndexBatchEncoder | None) -> None:
         all_prompts = [p for prompts in _OBJECT_PROTOTYPES.values() for p in prompts]
-        vecs = await self.embedder.embed_texts_batch(all_prompts, batch_size=64)  # type: ignore[attr-defined]
+        vecs = await self._embed_index_texts(all_prompts, 64, embed_batch)
         arr = np.asarray(vecs, dtype=np.float32)
         proto_mean = arr.mean(axis=0)
         centered = arr - proto_mean
@@ -368,11 +382,14 @@ class SemanticTagIndex:
         self._proto_mean = proto_mean
         self._proto_vecs = proto_vecs
 
-    async def prepare(self, *, build_if_missing: bool = True) -> bool:
+    async def prepare(
+        self, *, build_if_missing: bool = True, embed_batch: _IndexBatchEncoder | None = None
+    ) -> bool:
         """Load or build the cached CLIP embedding table for Protect's RAM vocabulary.
 
         With ``build_if_missing=False`` only a valid on-disk cache is loaded; returns False
         instead of embedding the whole vocabulary when there is none.
+        Supply ``embed_batch`` when a caller shares inference slots with foreground requests.
         """
         if self.ready:
             return True
@@ -400,7 +417,7 @@ class SemanticTagIndex:
                     "Building CLIP semantic index for %d Protect RAM tags (one-time cache)...",
                     len(sorted_tags),
                 )
-                vecs = await self.embedder.embed_texts_batch(sorted_tags, batch_size=128)  # type: ignore[attr-defined]
+                vecs = await self._embed_index_texts(sorted_tags, 128, embed_batch)
                 raw_mat = np.asarray(vecs, dtype=np.float32)
                 cache_path = self._cache_path(sorted_tags)
                 if cache_path is not None:
@@ -408,7 +425,7 @@ class SemanticTagIndex:
                 self.cache_hit = False
 
             self._finalize_matrices(sorted_tags, raw_mat)
-            await self._build_prototypes()
+            await self._build_prototypes(embed_batch)
             self.build_seconds = time.monotonic() - started
             self.last_error = None
             self.ready = True
@@ -420,17 +437,17 @@ class SemanticTagIndex:
             )
             return True
 
-    def _ensure_prepare_task(self) -> None:
+    def _ensure_prepare_task(self, embed_batch: _IndexBatchEncoder | None) -> None:
         if self._prepare_task is not None or self._lock.locked() or not self.vocab.tags:
             return
         self._prepare_task = asyncio.create_task(
-            self._prepare_in_background(), name="keystone-semantic-tag-build"
+            self._prepare_in_background(embed_batch), name="keystone-semantic-tag-build"
         )
         LOG.info("Semantic tag index is building in the background, using lexical tag matching")
 
-    async def _prepare_in_background(self) -> None:
+    async def _prepare_in_background(self, embed_batch: _IndexBatchEncoder | None) -> None:
         try:
-            await self.prepare()
+            await self.prepare(embed_batch=embed_batch)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
             LOG.warning("Background semantic tag index build failed: %s", self.last_error)
@@ -444,6 +461,9 @@ class SemanticTagIndex:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+            # A task cancelled before its coroutine starts cannot clear the reference itself.
+            if self._prepare_task is task:
+                self._prepare_task = None
 
     def _semantic_neighbors(
         self,
@@ -555,6 +575,7 @@ class SemanticTagIndex:
         *,
         embed_query: str = "",
         max_entries: int = 8,
+        background_embed_batch: _IndexBatchEncoder | None = None,
     ) -> SemanticQueryAnalysis:
         """Compute prompt-ensembled CLIP txtEmbed + semantic keyTags + zero-shot objectTypes.
 
@@ -573,7 +594,7 @@ class SemanticTagIndex:
                 if self._prepare_task is None and not self._lock.locked():
                     can_semantic = await self.prepare(build_if_missing=False)
                     if not can_semantic:
-                        self._ensure_prepare_task()
+                        self._ensure_prepare_task(background_embed_batch)
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 LOG.warning(

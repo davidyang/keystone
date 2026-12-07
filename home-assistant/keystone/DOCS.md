@@ -3,9 +3,21 @@
 ## Requirements
 
 - Home Assistant OS on 64-bit x86 (`amd64`) or ARM (`aarch64`), and UniFi Protect 7.3 or later.
-- Put the Home Assistant OS host and Protect console on the same LAN for automatic discovery. Use a stable IPv4 address for both, such as a DHCP reservation. A VM needs a bridged LAN adapter for discovery.
+- Put the Home Assistant OS host and Protect console on the same LAN for automatic discovery, or follow [Adopting across VLANs](#adopting-across-vlans) if they are on different VLANs. Use a stable IPv4 address for both, such as a DHCP reservation. A VM needs a bridged LAN adapter for discovery.
 - For the full feature set, start with 4 CPU cores, 8 GB of RAM and 16 GB of free space on the Home Assistant OS data disk. Actual usage depends on camera activity and your other apps. The image, downloaded models, search database and backups all use that disk. The default `balanced` memory profile uses `int8` search models to reduce memory use. On a smaller host, choose `lite` and turn off any [features you do not use](#feature-switches). The included models run on the CPU unless Keystone finds a [supported Intel GPU](#hardware-acceleration).
 - The host needs internet access to download the container image and fetch models as features initialize or are used. Speech-to-Text, face recognition, Enhance Face, plate recognition and AI Port detections add model downloads on top of the search models. Keystone includes PostgreSQL with pgvector.
+
+### Home Assistant Green and 4 GB ARM hosts
+
+Home Assistant Green has 4 GB of RAM, a quad-core ARM (`aarch64`) CPU without a supported GPU, and 32 GB of eMMC storage shared with Home Assistant OS, other apps and backups. Before starting Keystone for the first time, open **Configuration** and adjust these defaults:
+
+- Set **Memory profile** (`memory_profile`) to `lite`. It uses `int8` search models, unloads the search text encoder after five idle minutes, and uses the lighter AI Port detector.
+- Turn off any [feature switches](#feature-switches) you do not need before starting. All five start on; turning off unused ones saves RAM and avoids downloading extra models onto the 32 GB eMMC.
+- Leave **Backfill older events** off at first. Historical indexing runs on CPU and can keep a small ARM host busy for hours.
+- For event descriptions, point **Vision provider** at a separate Ollama or OpenAI-compatible server or a hosted API, or leave **Vision endpoint** blank to run Find Anything search without descriptions. The built-in `openvino` vision provider is `amd64`-only.
+- Watch free space on the data disk: the container image, downloaded models, PostgreSQL search database and Home Assistant backups all share it.
+
+Cross-VLAN adoption, `keystone` CLI commands and advanced `/data/config.yaml` edits work the same on Home Assistant Green as on any other Home Assistant OS host; see [Adopting across VLANs](#adopting-across-vlans) and [Advanced settings](#advanced-settings) below.
 
 ## Install and adopt
 
@@ -32,7 +44,7 @@ If you use Home Assistant Container, run Keystone separately using [Docker Compo
 
 Except with `openvino`, run or host the vision model separately and ensure its endpoint is reachable from Home Assistant OS. After saving a vision configuration and restarting Keystone, enable **AI Summary** in **Protect → Settings → Intelligence** (on Protect 7.4+, toggle **Basic Understanding** **Off → On** and click **Apply Changes**, or turn on the **AI Summary** icon under **Selected Only**). Open an event and click the **NeXT AI Summary** icon in the player toolbar to view saved descriptions. Search remains local regardless of which vision provider you choose. Event descriptions send selected frames to the configured vision endpoint.
 
-In standalone Keystone installations, `vision.caption_object_types` in `config.yaml` limits automatic descriptions by detected object type. `vision.allowed_cameras` controls which cameras generate automatic descriptions and on-demand AI Summaries. See [Event descriptions](https://github.com/seeARMS/keystone#event-descriptions-ollama-lm-studio-omlx-openai-anthropic).
+Settings not shown on the **Configuration** tab — such as `vision.caption_object_types` (limit automatic descriptions by detected object type) or `vision.allowed_cameras` (limit which cameras generate descriptions and on-demand AI Summaries) — can be set in `/data/config.yaml`. See [Advanced settings](#advanced-settings) and [Event descriptions](https://github.com/seeARMS/keystone#event-descriptions-ollama-lm-studio-omlx-openai-anthropic).
 
 ### Feature switches
 
@@ -58,6 +70,27 @@ To check what Keystone uses, open the dashboard and select the badge at the top 
 
 **Face Recognition model terms.** Keystone downloads pretrained InsightFace weights at runtime. The weights are licensed for non-commercial research only. If your use falls outside those terms, turn off **Face Recognition** before starting the app or obtain the appropriate rights. [InsightFace model license](https://github.com/deepinsight/insightface#license)
 
+### Advanced settings
+
+On first start, Keystone writes a full sample configuration to `/data/config.yaml` inside the app's persistent data directory. Every option shown on the **Configuration** tab overrides the matching field in `/data/config.yaml` on startup. Options that are not on the **Configuration** tab — such as `device.discovery_controller_port`, `vision.allowed_cameras`, `vision.caption_object_types`, per-camera `cameras:` hints, `vehicles:` plate labels, or `notifier:` webhooks/MQTT — are read from `/data/config.yaml` and preserved across restarts and updates.
+
+To edit `/data/config.yaml` on Home Assistant OS:
+
+1. Install the **Advanced SSH & Web Terminal** community app (the basic Terminal & SSH app does not expose `docker`), turn **Protection mode** **Off** on its **Info** tab, restart that terminal app and open it.
+2. Copy the file out of the running Keystone container, edit it, copy it back and restore permissions (Keystone's slim container does not include `nano` or `vi`):
+
+   ```bash
+   container=$(docker ps --filter name=keystone --format '{{.Names}}')
+   echo "$container"   # confirm one container name, e.g. addon_b38078ff_keystone
+   docker cp "$container:/data/config.yaml" /tmp/keystone-config.yaml
+   nano /tmp/keystone-config.yaml
+   docker cp /tmp/keystone-config.yaml "$container:/data/config.yaml"
+   docker exec "$container" sh -c 'chown root:keystone /data/config.yaml && chmod 0640 /data/config.yaml'
+   rm /tmp/keystone-config.yaml
+   ```
+
+3. Restart Keystone from **Settings → Apps → Keystone → Info**, then turn **Protection mode** back **On** in **Advanced SSH & Web Terminal** and restart it.
+
 ## Host ports and troubleshooting
 
 The app shares the Home Assistant OS host's network so Protect can discover it by LAN broadcast and connect back at the same IP. Home Assistant Core and other apps share these host ports. Free any conflicting port or run Keystone on a dedicated LAN IP using a [separate deployment](https://github.com/seeARMS/keystone#kubernetes--dedicated-ip-deployments).
@@ -65,6 +98,7 @@ The app shares the Home Assistant OS host's network so Protect can discover it b
 | Direction | Port | Purpose |
 | --- | --- | --- |
 | Protect ↔ Home Assistant OS | `10001/UDP` | LAN discovery |
+| Home Assistant OS → Protect | `<Protect ephemeral port>/UDP` | Optional unicast cross-VLAN discovery (`keystone announce` / `device.discovery_controller_port`, initial adoption only) |
 | Protect → Home Assistant OS | `8080/TCP` | AI Key adoption and management over HTTPS |
 | Protect → Home Assistant OS | `5432/TCP` | Find Anything's PostgreSQL connection over TLS, restricted to `controller_ip` |
 | Protect → Home Assistant OS | `443/TCP` | AI Port adoption and management over HTTPS, when **AI Port** is on |
@@ -79,8 +113,47 @@ Home Assistant's usual web port is `8123/TCP`. If a reverse proxy app such as **
 
 - **The app fails to start:** Open its **Log** tab and check the configuration error or the specific port that failed to bind. A PostgreSQL app listening on `5432/TCP` or another app on `8080/TCP` can prevent startup. Move the other app's port as described above; changing Keystone's ports breaks adoption.
   If fetching Protect's TLS certificate times out, check `controller_ip` and verify the firewall allows `7442/TCP` from Home Assistant OS to Protect. When Protect runs on a UniFi gateway across VLANs, add a rule targeting the **Gateway** zone (**LAN Local** on older UniFi setups) alongside any inter-VLAN rules.
-- **Protect cannot discover Keystone:** Confirm both hosts share a broadcast domain and UDP `10001` is available. For a routed setup, use Protect's IP adoption with the Home Assistant OS host's IP and allow the connections above. Preserve the Protect console's real source IP for PostgreSQL access.
+- **Protect cannot discover Keystone:** Confirm both hosts share a broadcast domain and UDP `10001` is available. On a separate VLAN, UniFi Protect will not show an unadopted AI Key until discovery reaches it — follow [Adopting across VLANs](#adopting-across-vlans) below. Preserve the Protect console's real source IP for PostgreSQL access.
 - **Protect adopts Keystone but Find Anything returns no results:** Check the app log for model download or search connection errors. Confirm the console can reach `5432/TCP`, Basic Understanding (Basic Object Recognition) is enabled, and the camera has generated a new smart detection since adoption.
+
+### Adopting across VLANs
+
+UniFi Protect only learns an unadopted AI Key's IP address from UDP `10001` discovery, which does not cross VLAN boundaries on its own. Discovery is only needed **once** for initial adoption — afterward, Keystone reconnects across VLANs over TCP (`7442–7444`).
+
+First start Keystone and verify your firewall allows the TCP ports in the table above (if Protect runs on a UniFi gateway, add a rule targeting the **Gateway** / **LAN Local** zone for `7442–7444/TCP`). Then use either option:
+
+- **Option 1 — UDP `10001` relay (automatic):** Relay UDP `10001` (`233.89.188.1` / broadcast) between Protect's VLAN and Home Assistant's VLAN (for example with `udp-broadcast-relay-redux`). Keystone replies unicast to Protect's ephemeral source port.
+- **Option 2 — One-shot unicast announce (no relay needed):**
+
+  1. SSH into your **UniFi Protect console** and find `unifi-protect`'s current ephemeral UDP discovery port (the non-loopback UDP port in the local address column, for example `*:54321` → `54321`; this port changes if `unifi-protect` restarts):
+
+     ```bash
+     ss -ulpn | grep unifi-protect
+     ```
+
+     Allow UDP traffic from your Home Assistant OS host to Protect on that port (on a UniFi gateway, include the **Gateway** / **LAN Local** zone).
+
+  2. On Home Assistant OS, running `keystone` directly in a terminal returns `unknown command` because the terminal shell runs in its own container, not inside Keystone's container. Open the **Advanced SSH & Web Terminal** community app (the basic Terminal & SSH app does not expose `docker`) with **Protection mode** turned **Off** on its **Info** tab, and restart that terminal app after toggling Protection mode.
+
+  3. Find Keystone's container name and run `keystone announce` inside it. Replace `192.0.2.10` with your Protect console's IPv4 address and `<PROTECT_UDP_PORT>` with the port from step 1. Omit `-e KEYSTONE_AIPORT_ENABLED=true` if you turned **AI Port** off in Configuration:
+
+     ```bash
+     container=$(docker ps --filter name=keystone --format '{{.Names}}')
+     echo "$container"   # confirm one container name, e.g. addon_b38078ff_keystone
+     docker exec -u keystone \
+       -e KEYSTONE_CONTROLLER_HOST=192.0.2.10 \
+       -e KEYSTONE_AIPORT_ENABLED=true \
+       "$container" \
+       keystone announce --port <PROTECT_UDP_PORT>
+     ```
+
+     `docker exec` does not inherit the options set on Home Assistant's **Configuration** tab — without `-e KEYSTONE_CONTROLLER_HOST`, `keystone announce` falls back to the sample `controller.host` address in `/data/config.yaml` and sends the packet to the wrong address. Confirm that the printed `... to <IP>:<PORT>` line shows your Protect console's IP and UDP port.
+
+  4. Adopt the **AI Key** (and **AI Port**, if enabled) in **UniFi Protect → UniFi Devices**, then turn **Protection mode** back **On** in **Advanced SSH & Web Terminal** and restart it.
+
+If you prefer a config setting over `keystone announce`, add `discovery_controller_port: <PROTECT_UDP_PORT>` under `device:` in `/data/config.yaml` (see [Advanced settings](#advanced-settings)) and restart Keystone; Keystone stops sending unicast announces once all enabled devices are adopted.
+
+> **When Protect also routes Home Assistant's VLAN (UDM / UCG):** A gateway running Protect may connect to Home Assistant from its gateway IP on Home Assistant's VLAN rather than from `controller_ip`. Keystone logs that as `Rejected /api/adopt from unauthorized peer <IP>`, and its bundled PostgreSQL also checks the connecting IP against `controller_ip`. The Home Assistant app does not currently expose `trusted_peers` in its Configuration UI, so if Protect connects from a different source IP than `controller_ip`, place Home Assistant on Protect's VLAN or deploy Keystone on a host where `KEYSTONE_CONTROLLER_TRUSTED_PEERS` can be set (see [Adopting across VLANs](https://github.com/seeARMS/keystone#adopting-across-vlans)).
 
 ## Update, back up and verify persistence
 

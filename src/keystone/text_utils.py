@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable, Sequence
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _POSSESSIVE_SUFFIXES = ("'s", "\u2019s")
+
+
+def fold_accents(value: str) -> str:
+    """Strip combining accents, so "Škoda" reads as "Skoda"."""
+    return "".join(c for c in unicodedata.normalize("NFD", value) if not unicodedata.combining(c))
 
 
 def tokenize_words(text: str) -> list[str]:

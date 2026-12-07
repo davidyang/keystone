@@ -60,6 +60,7 @@ from .taxonomy import (
     DELIVERY_TOKENS,
     EXTENDED_CARRIER_BRANDS,
     OBJECT_FILTER_WORDS,
+    VEHICLE_MAKE_ALIASES,
     VEHICLE_TYPE_WORDS,
     WILDLIFE_SPECIES,
     singular_candidates,
@@ -67,6 +68,7 @@ from .taxonomy import (
 from .text_utils import (
     compile_names_pattern,
     contains_token_sequence,
+    fold_accents,
     name_mentioned,
     redact_names,
     tokenize_words,
@@ -178,7 +180,7 @@ _EMPTY_SCENE_PHRASES: tuple[tuple[str, ...], ...] = tuple(
 _FALLBACK_VEHICLE_TYPES = VEHICLE_TYPE_WORDS | {"coupe", "hatchback", "wagon", "crossover", "camper", "rv"}
 _HINT_VEHICLE_TYPES = _FALLBACK_VEHICLE_TYPES | PROTECT_VEHICLE_TYPES.keys()
 _FALLBACK_CLASS_TOKENS: dict[str, frozenset[str]] = {
-    "vehicle": OBJECT_FILTER_WORDS["vehicle"] | _FALLBACK_VEHICLE_TYPES | {"chevy", "vw", "volvo", "gmc", "ram", "dodge"},
+    "vehicle": OBJECT_FILTER_WORDS["vehicle"] | _FALLBACK_VEHICLE_TYPES | VEHICLE_MAKE_ALIASES,
     "person": OBJECT_FILTER_WORDS["person"]
     | frozenset(
         {
@@ -648,19 +650,15 @@ class _MatchedSighting:
     delta_s: int
 
 
-def _fold_accents(value: str) -> str:
-    return "".join(c for c in unicodedata.normalize("NFD", value) if not unicodedata.combining(c))
-
-
 def _hint_attribute(key: str, raw: str, vocab: RamTagVocabulary, carrier: str, description: str) -> str:
     value = " ".join(raw.lower().split())
     if not value or not raw.isprintable():
         return ""
     # Fold accents for vocabulary lookup only. Preserve the source spelling in the hint.
-    label = _fold_accents(value)
+    label = fold_accents(value)
     if not re.fullmatch(r"[a-z]+(?:[ -][a-z]+)*", label):
         return ""
-    if EXTENDED_CARRIER_BRANDS.intersection(tokenize_words(label)) or name_mentioned(label, _fold_accents(carrier)):
+    if EXTENDED_CARRIER_BRANDS.intersection(tokenize_words(label)) or name_mentioned(label, fold_accents(carrier)):
         return ""
 
     if key == "vehicle_color":
@@ -2007,7 +2005,7 @@ class WorkerService:
         distinct_classes = {c for c in grouped if c}
         multi_class = len(distinct_classes) > 1
         norm_tags = tuple(str(t).strip().lower() for t in (tags or ()) if str(t).strip())
-        identity_pattern = compile_names_pattern(_fold_accents(n) for n in (*vehicle_names, *person_names) if n)
+        identity_pattern = compile_names_pattern(fold_accents(n) for n in (*vehicle_names, *person_names) if n)
         norm_attrs = {}
         for key, raw in (attributes or {}).items():
             if not isinstance(raw, str) or not (value := raw.strip()):
@@ -2021,7 +2019,7 @@ class WorkerService:
             public_items = []
             for item in items:
                 normalized = unicodedata.normalize("NFC", " ".join(item.split()))
-                folded = _fold_accents(normalized)
+                folded = fold_accents(normalized)
                 if identity_pattern and identity_pattern.search(folded):
                     continue
                 if any(self._redact_names(form) != form for form in {normalized, folded}):
