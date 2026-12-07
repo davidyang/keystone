@@ -11,7 +11,7 @@ from pathlib import Path
 from aiohttp import web
 
 from keystone.aiport import AiPortService, PairedCameraState
-from keystone.aiport_flv import FlvStreamRelay
+from keystone.aiport_flv import FlvStreamRelay, build_flv_tag
 from keystone.config import Config
 from keystone.onvif_substream import (
     _MAX_SOAP_RESPONSE_BYTES,
@@ -426,12 +426,35 @@ async def test_discover_onvif_substream_multisource_matches_only_paired_camera()
 
 
 async def test_discover_onvif_substream_caps_oversized_soap_response():
-    async def handle_huge(request: web.Request) -> web.Response:
-        return web.Response(text="x" * (_MAX_SOAP_RESPONSE_BYTES + 1024))
+    async def handle_device(request: web.Request) -> web.Response:
+        xml = (
+            '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
+            "<s:Body><GetServicesResponse><Service>"
+            "<Namespace>http://www.onvif.org/ver10/media/wsdl</Namespace>"
+            f"<XAddr>http://127.0.0.1:{request.url.port}/onvif/media</XAddr>"
+            "</Service></GetServicesResponse></s:Body></s:Envelope>"
+        )
+        return web.Response(text=xml, content_type="application/soap+xml")
+
+    async def handle_huge_media(request: web.Request) -> web.Response:
+        # Valid ONVIF XML padded past the 512 KiB cap so parsing would succeed without the cap.
+        padding = "x" * (_MAX_SOAP_RESPONSE_BYTES + 1024)
+        xml = (
+            '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
+            f"<s:Body><!-- {padding} --><GetProfilesResponse>"
+            '<Profiles token="p1"><VideoEncoderConfiguration>'
+            "<Encoding>H264</Encoding><Resolution><Width>3840</Width><Height>2160</Height></Resolution>"
+            "</VideoEncoderConfiguration></Profiles>"
+            '<Profiles token="p2"><VideoEncoderConfiguration>'
+            "<Encoding>H264</Encoding><Resolution><Width>1280</Width><Height>720</Height></Resolution>"
+            "</VideoEncoderConfiguration></Profiles>"
+            "</GetProfilesResponse></s:Body></s:Envelope>"
+        )
+        return web.Response(text=xml, content_type="application/soap+xml")
 
     app = web.Application()
-    app.router.add_post("/onvif/device_service", handle_huge)
-    app.router.add_post("/onvif/media", handle_huge)
+    app.router.add_post("/onvif/device_service", handle_device)
+    app.router.add_post("/onvif/media", handle_huge_media)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -779,5 +802,167 @@ async def test_flv_relay_wait_until_ready_fails_fast_and_fires_on_unavailable(tm
         assert ready is False
         await asyncio.wait_for(unavailable_fired.wait(), timeout=2.0)
         assert relay.running is False
+    finally:
+        await relay.stop()
+
+
+async def test_substream_probe_handoff_survives_change_video_settings_and_banks_bytes(
+    tmp_path: Path, monkeypatch
+):
+    """Probe guard survives concurrent ChangeVideoSettings and closing video2/video3 keeps bytesSent monotonic."""
+    probe_entered = asyncio.Event()
+    release_probe = asyncio.Event()
+    seen_timeouts: list[float] = []
+
+    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+        return OnvifSubstream(
+            url=stream_url.replace("video1", "video2"),
+            profile_token="media_profile2",
+            width=1280,
+            height=720,
+            fps=10,
+            bitrate_kbps=1024,
+        )
+
+    async def fake_ready(
+        self: FlvStreamRelay, *, timeout: float = 15.0, max_failures: int = 2
+    ) -> bool:
+        seen_timeouts.append(timeout)
+        probe_entered.set()
+        await release_probe.wait()
+        return True
+
+    monkeypatch.setattr("keystone.aiport.discover_onvif_substream", fake_discover)
+    monkeypatch.setattr(FlvStreamRelay, "wait_until_ready", fake_ready)
+    monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda self, cam: None)
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.aiport.flv_audio_header_timeout = 20.0
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+
+    try:
+        await svc._handle_onvif_stream_control(
+            {
+                "deviceID": "CAM_HANDOFF",
+                "streamUrl": "rtsp://127.0.0.1/media/video1",
+                "width": 3840,
+                "height": 2160,
+                "fps": 15,
+                "audio": True,
+            }
+        )
+        cam = svc._cameras["CAM_HANDOFF"]
+        assert cam.substream_task is not None
+
+        # Wait until probe_relay is created and inside wait_until_ready(), then hold _cameras_lock
+        # while wait_until_ready() returns True and run ChangeVideoSettings with 0 substream sinks.
+        # hold_probe() must keep has_local_consumers True so ChangeVideoSettings does not tear down
+        # probe_relay mid-handoff.
+        await asyncio.wait_for(probe_entered.wait(), timeout=2.0)
+        async with svc._cameras_lock:
+            release_probe.set()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert cam.substream_relay is not None
+            assert cam.substream_relay.has_local_consumers is True
+            probe_relay = cam.substream_relay
+            await svc._handle_change_video_settings(
+                {
+                    "deviceID": "CAM_HANDOFF",
+                    "video": {
+                        "video1": {
+                            "avSerializer": {
+                                "destinations": ["tcp://127.0.0.1:7550"],
+                                "parameters": {"streamName": "s_high"},
+                            }
+                        },
+                        "video2": {
+                            "avSerializer": {
+                                "destinations": ["tcp://127.0.0.1:7550"],
+                                "parameters": {"streamName": "s_med"},
+                            }
+                        },
+                        "video3": {
+                            "avSerializer": {
+                                "destinations": ["tcp://127.0.0.1:7550"],
+                                "parameters": {"streamName": "s_low"},
+                            }
+                        },
+                    },
+                }
+            )
+            assert cam.substream_relay is probe_relay
+
+        await cam.substream_task
+        assert seen_timeouts == [25.0]
+        assert cam.substream_ready is True
+        assert cam.substream_relay is probe_relay
+        assert cam.substream_relay.has_local_consumers is False
+        assert set(cam.substream_relay.active_channels) == {"video2", "video3"}
+        assert cam.relay is not None
+        assert cam.relay.active_channels == ["video1"]
+
+        # Closing video2 then video3 via /dev/null must bank substream bytes before remove_channel zeroes them.
+        cam.relay.bytes_sent = 1000
+        cam.substream_relay.bytes_sent = 400
+        await svc._handle_change_video_settings(
+            {
+                "deviceID": "CAM_HANDOFF",
+                "video": {"video2": {"avSerializer": {"destinations": ["file:///dev/null"]}}},
+            }
+        )
+        assert svc.status()["pairedCameras"][0]["bytesSent"] == 1400
+        await svc._handle_change_video_settings(
+            {
+                "deviceID": "CAM_HANDOFF",
+                "video": {"video3": {"avSerializer": {"destinations": ["file:///dev/null"]}}},
+            }
+        )
+        assert cam.substream_relay is None
+        assert cam.substream_bytes_sent == 400
+        assert svc.status()["pairedCameras"][0]["bytesSent"] == 1400
+    finally:
+        await svc._stop_camera_pipelines(svc._cameras["CAM_HANDOFF"])
+
+
+async def test_flv_relay_audio_only_reconnects_still_trigger_on_unavailable(tmp_path: Path):
+    """Audio-only FLV tags without AVC video must not reset consecutive failures."""
+    import stat
+    import sys
+
+    aac_seq = build_flv_tag(0x08, b"\xaf\x00\x12\x10", 0, extended=False)
+    aac_frame = build_flv_tag(0x08, b"\xaf\x01\xde\xad", 20, extended=False)
+    fake_ffmpeg = tmp_path / "audio_only_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        "\n".join(
+            [
+                f"#!{sys.executable}",
+                "import sys",
+                f"data = b'FLV\\x01\\x05\\x00\\x00\\x00\\x09\\x00\\x00\\x00\\x00' + {aac_seq!r} + {aac_frame!r}",
+                "sys.stdout.buffer.write(data)",
+                "sys.stdout.buffer.flush()",
+                "sys.exit(1)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(fake_ffmpeg.stat().st_mode | stat.S_IXUSR)
+
+    unavailable_fired = asyncio.Event()
+    relay = FlvStreamRelay(
+        ffmpeg_path=str(fake_ffmpeg),
+        device_id="CAM_AUDIO_ONLY",
+        rtsp_url="rtsp://127.0.0.1/audio_only_sub",
+        max_consecutive_failures=2,
+        on_unavailable=unavailable_fired.set,
+    )
+    try:
+        ready = await relay.wait_until_ready(timeout=5.0, max_failures=2)
+        assert ready is False
+        assert relay._stream_established is False
+        await asyncio.wait_for(unavailable_fired.wait(), timeout=2.0)
+        assert relay.unavailable is True
     finally:
         await relay.stop()
